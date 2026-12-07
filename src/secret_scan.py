@@ -14,6 +14,8 @@ TEXT_SUFFIXES = {
     ".py", ".js", ".ts", ".tsx", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".hpp",
     ".json", ".yml", ".yaml", ".toml", ".env", ".ini", ".md", ".txt", ".xml", ".properties",
 }
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024
+BINARY_SAMPLE_BYTES = 8192
 
 PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
@@ -42,11 +44,44 @@ def redact_line(line: str, match: re.Match[str]) -> str:
     return snippet
 
 
+def display_path(path: Path, root: Path) -> str:
+    """Prefer a stable relative path under the scan root."""
+    base = root if root.is_dir() else root.parent
+    try:
+        return str(path.resolve().relative_to(base.resolve())).replace("\\", "/")
+    except ValueError:
+        return str(path).replace("\\", "/")
+
+
+def is_probably_binary(path: Path, sample_size: int = BINARY_SAMPLE_BYTES) -> bool:
+    try:
+        with path.open("rb") as fh:
+            chunk = fh.read(sample_size)
+    except OSError as ex:
+        raise OSError(f"cannot read {path}: {ex}") from ex
+    return b"\x00" in chunk
+
+
+def should_skip_file(path: Path, max_bytes: int) -> bool:
+    try:
+        size = path.stat().st_size
+    except OSError as ex:
+        raise OSError(f"cannot stat {path}: {ex}") from ex
+    if size > max_bytes:
+        return True
+    return is_probably_binary(path)
+
+
 def load_ignore_patterns(root: Path, explicit: Path | None = None) -> list[re.Pattern[str]]:
     """Load path allowlist patterns from .secretignore (one glob-ish regex per line)."""
-    path = explicit if explicit is not None else root / ".secretignore"
-    if not path.is_file():
-        return []
+    if explicit is not None:
+        if not explicit.is_file():
+            raise ValueError(f"ignore file not found: {explicit}")
+        path = explicit
+    else:
+        path = root / ".secretignore"
+        if not path.is_file():
+            return []
     patterns: list[re.Pattern[str]] = []
     try:
         lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -79,9 +114,15 @@ def is_ignored(path: Path, root: Path, ignore_patterns: list[re.Pattern[str]]) -
     return any(p.search(c) for c in candidates for p in ignore_patterns)
 
 
-def iter_files(root: Path, ignore_patterns: list[re.Pattern[str]] | None = None) -> list[Path]:
+def iter_files(
+    root: Path,
+    ignore_patterns: list[re.Pattern[str]] | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> list[Path]:
     ignore_patterns = ignore_patterns or []
     if root.is_file():
+        if should_skip_file(root, max_bytes):
+            return []
         return [root]
     files: list[Path] = []
     for path in root.rglob("*"):
@@ -95,21 +136,23 @@ def iter_files(root: Path, ignore_patterns: list[re.Pattern[str]] | None = None)
             continue
         if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {".env", "Dockerfile"}:
             continue
+        if should_skip_file(path, max_bytes):
+            continue
         files.append(path)
     return sorted(files)
 
 
-def scan_file(path: Path) -> list[Finding]:
+def scan_file(path: Path, root: Path | None = None) -> list[Finding]:
     findings: list[Finding] = []
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError as ex:
         raise OSError(f"cannot read {path}: {ex}") from ex
+    shown = display_path(path, root) if root is not None else str(path).replace("\\", "/")
     for i, line in enumerate(text.splitlines(), 1):
         for rule, pattern in PATTERNS:
-            match = pattern.search(line)
-            if match:
-                findings.append(Finding(str(path), i, rule, redact_line(line, match)))
+            for match in pattern.finditer(line):
+                findings.append(Finding(shown, i, rule, redact_line(line, match)))
     return findings
 
 
@@ -122,7 +165,17 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Allowlist file (default: <path>/.secretignore when path is a directory)",
     )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_BYTES,
+        help=f"Skip files larger than this many bytes (default: {DEFAULT_MAX_BYTES})",
+    )
     args = parser.parse_args(argv)
+
+    if args.max_bytes < 1:
+        print("error: --max-bytes must be >= 1", file=sys.stderr)
+        return 2
 
     root = Path(args.path)
     if not root.exists():
@@ -133,8 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ignore_patterns = load_ignore_patterns(ignore_root, args.ignore_file)
         findings: list[Finding] = []
-        for file_path in iter_files(root, ignore_patterns):
-            findings.extend(scan_file(file_path))
+        for file_path in iter_files(root, ignore_patterns, max_bytes=args.max_bytes):
+            findings.extend(scan_file(file_path, root=root))
     except (OSError, ValueError) as ex:
         print(f"error: {ex}", file=sys.stderr)
         return 2
